@@ -111,6 +111,9 @@ func (l *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName strin
 			klog.Errorf("Unable to update loadbalancer, error: %v", err)
 			return nil, err
 		}
+		if err := errNodesWithoutAddress(nodes); err != nil {
+			return nil, err
+		}
 
 		return lbStatusFor(ul)
 	}
@@ -123,6 +126,9 @@ func (l *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName strin
 	civolb, err = getLoadBalancer(ctx, l.client.civoClient, l.client.kclient, clusterName, service)
 	if err != nil && !strings.Contains(err.Error(), string(civogo.ZeroMatchesError)) {
 		klog.Errorf("Unable to get loadbalancer, error: %v", err)
+		return nil, err
+	}
+	if err := errNodesWithoutAddress(nodes); err != nil {
 		return nil, err
 	}
 
@@ -294,7 +300,7 @@ func (l *loadbalancer) UpdateLoadBalancer(ctx context.Context, clusterName strin
 		updateServiceAnnotation(service, annotationClientTimeout, civolb.Options.ClientTimeout)
 	}
 
-	return nil
+	return errNodesWithoutAddress(nodes)
 }
 
 // EnsureLoadBalancerDeleted deletes the specified load balancer if it
@@ -484,6 +490,27 @@ func nodeBackendIP(node *v1.Node) string {
 		}
 	}
 	return ""
+}
+
+// errNodesWithoutAddress returns an error naming the nodes that were left out
+// of the backends because they have no address yet, or nil when every node has
+// one. It is returned after the load balancer has been created or updated with
+// the other nodes, so the service controller requeues the service and calls
+// EnsureLoadBalancer again with backoff. The cloud node controller sets the
+// node addresses in a separate update after the providerID, and an address
+// change alone does not trigger a new load balancer host sync, so without the
+// retry such a node would stay out until some other change synced the service.
+func errNodesWithoutAddress(nodes []*v1.Node) error {
+	var missing []string
+	for _, node := range nodes {
+		if nodeBackendIP(node) == "" {
+			missing = append(missing, node.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("nodes without an address were left out of the load balancer backends and will be added on retry: %s", strings.Join(missing, ", "))
 }
 
 func updateServiceAnnotation(service *v1.Service, key, value string) {
