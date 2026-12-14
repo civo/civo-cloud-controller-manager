@@ -111,6 +111,9 @@ func (l *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName strin
 			klog.Errorf("Unable to update loadbalancer, error: %v", err)
 			return nil, err
 		}
+		if err := errNodesWithoutAddress(nodes); err != nil {
+			return nil, err
+		}
 
 		return lbStatusFor(ul)
 	}
@@ -123,6 +126,9 @@ func (l *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName strin
 	civolb, err = getLoadBalancer(ctx, l.client.civoClient, l.client.kclient, clusterName, service)
 	if err != nil && !strings.Contains(err.Error(), string(civogo.ZeroMatchesError)) {
 		klog.Errorf("Unable to get loadbalancer, error: %v", err)
+		return nil, err
+	}
+	if err := errNodesWithoutAddress(nodes); err != nil {
 		return nil, err
 	}
 
@@ -175,19 +181,7 @@ func (l *loadbalancer) updateLBConfig(civolb *civogo.LoadBalancer, service *v1.S
 		}
 	}
 
-	backends := []civogo.LoadBalancerBackendConfig{}
-	for _, port := range service.Spec.Ports {
-		for _, node := range nodes {
-			backends = append(backends, civogo.LoadBalancerBackendConfig{
-				IP:              node.Status.Addresses[0].Address,
-				Protocol:        getProtocol(service, port),
-				SourcePort:      port.Port,
-				TargetPort:      port.NodePort,
-				HealthCheckPort: service.Spec.HealthCheckNodePort,
-			})
-		}
-	}
-	lbuc.Backends = backends
+	lbuc.Backends = buildBackends(service, nodes)
 
 	if ip := getReservedIPFromAnnotation(service); ip != "" {
 		rip, err := l.client.civoClient.FindIP(ip)
@@ -306,7 +300,7 @@ func (l *loadbalancer) UpdateLoadBalancer(ctx context.Context, clusterName strin
 		updateServiceAnnotation(service, annotationClientTimeout, civolb.Options.ClientTimeout)
 	}
 
-	return nil
+	return errNodesWithoutAddress(nodes)
 }
 
 // EnsureLoadBalancerDeleted deletes the specified load balancer if it
@@ -428,19 +422,7 @@ func createLoadBalancer(ctx context.Context, clusterName string, service *v1.Ser
 		lbc.MaxConcurrentRequests = &maxReq
 	}
 
-	backends := []civogo.LoadBalancerBackendConfig{}
-	for _, port := range service.Spec.Ports {
-		for _, node := range nodes {
-			backends = append(backends, civogo.LoadBalancerBackendConfig{
-				IP:              node.Status.Addresses[0].Address,
-				Protocol:        getProtocol(service, port),
-				SourcePort:      port.Port,
-				TargetPort:      port.NodePort,
-				HealthCheckPort: service.Spec.HealthCheckNodePort,
-			})
-		}
-	}
-	lbc.Backends = backends
+	lbc.Backends = buildBackends(service, nodes)
 
 	lb, err := civoClient.CreateLoadBalancer(&lbc)
 	if err != nil {
@@ -467,6 +449,68 @@ func createLoadBalancer(ctx context.Context, clusterName string, service *v1.Ser
 	}
 
 	return nil
+}
+
+// buildBackends returns one backend per service port and node. Nodes that
+// have no address yet (for example a node that joined but was not initialized
+// by the cloud node controller) are skipped instead of indexing into an empty
+// address list.
+func buildBackends(service *v1.Service, nodes []*v1.Node) []civogo.LoadBalancerBackendConfig {
+	backends := []civogo.LoadBalancerBackendConfig{}
+	for _, port := range service.Spec.Ports {
+		for _, node := range nodes {
+			ip := nodeBackendIP(node)
+			if ip == "" {
+				klog.Warningf("Skipping node %s as a load balancer backend: it has no address yet", node.Name)
+				continue
+			}
+			backends = append(backends, civogo.LoadBalancerBackendConfig{
+				IP:              ip,
+				Protocol:        getProtocol(service, port),
+				SourcePort:      port.Port,
+				TargetPort:      port.NodePort,
+				HealthCheckPort: service.Spec.HealthCheckNodePort,
+			})
+		}
+	}
+	return backends
+}
+
+// nodeBackendIP returns the node's InternalIP, or its first non-empty address
+// when it has no InternalIP, or "" when it has no address at all.
+func nodeBackendIP(node *v1.Node) string {
+	for _, addr := range node.Status.Addresses {
+		if addr.Type == v1.NodeInternalIP && addr.Address != "" {
+			return addr.Address
+		}
+	}
+	for _, addr := range node.Status.Addresses {
+		if addr.Address != "" {
+			return addr.Address
+		}
+	}
+	return ""
+}
+
+// errNodesWithoutAddress returns an error naming the nodes that were left out
+// of the backends because they have no address yet, or nil when every node has
+// one. It is returned after the load balancer has been created or updated with
+// the other nodes, so the service controller requeues the service and calls
+// EnsureLoadBalancer again with backoff. The cloud node controller sets the
+// node addresses in a separate update after the providerID, and an address
+// change alone does not trigger a new load balancer host sync, so without the
+// retry such a node would stay out until some other change synced the service.
+func errNodesWithoutAddress(nodes []*v1.Node) error {
+	var missing []string
+	for _, node := range nodes {
+		if nodeBackendIP(node) == "" {
+			missing = append(missing, node.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("nodes without an address were left out of the load balancer backends and will be added on retry: %s", strings.Join(missing, ", "))
 }
 
 func updateServiceAnnotation(service *v1.Service, key, value string) {
