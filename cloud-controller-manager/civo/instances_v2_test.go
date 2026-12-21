@@ -237,3 +237,82 @@ func TestInstanceShutdownV2(t *testing.T) {
 	g.Expect(err).To(BeNil())
 	g.Expect(shutdown).To(BeFalse())
 }
+
+// listInstancesErrorClient wraps a civogo.Clienter so that listing the cluster's
+// instances always fails with a non-ZeroMatches error.
+type listInstancesErrorClient struct {
+	civogo.Clienter
+	err error
+}
+
+func (c *listInstancesErrorClient) ListKubernetesClusterInstances(string) ([]civogo.Instance, error) {
+	return nil, c.err
+}
+
+func (c *listInstancesErrorClient) FindKubernetesClusterInstance(string, string) (*civogo.Instance, error) {
+	return nil, c.err
+}
+
+// newControlPlaneNode returns an uninitialized control-plane node that the
+// instance API does not list.
+func newControlPlaneNode(roleLabel string) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-master", Labels: map[string]string{roleLabel: "true"}},
+		Spec:       corev1.NodeSpec{Taints: []corev1.Taint{uninitializedTaint}},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: "192.168.1.2"},
+			{Type: corev1.NodeHostName, Address: "test-master"},
+		}},
+	}
+}
+
+// The Civo instance API does not list control-plane instances, so a
+// control-plane node must be treated as existing and be initialized from its
+// own addresses instead of being deleted or left uninitialized.
+func TestControlPlaneNodeMissingFromInstanceAPI(t *testing.T) {
+	for _, label := range []string{labelNodeRoleControlPlane, labelNodeRoleMaster} {
+		t.Run(label, func(t *testing.T) {
+			g := NewWithT(t)
+			node := newControlPlaneNode(label)
+			i, _ := newV2TestSetup(t, nil, node)
+
+			exists, err := i.InstanceExists(context.TODO(), node)
+			g.Expect(err).To(BeNil())
+			g.Expect(exists).To(BeTrue())
+
+			meta, err := i.InstanceMetadata(context.TODO(), node)
+			g.Expect(err).To(BeNil())
+			g.Expect(meta.ProviderID).To(BeEmpty())
+			g.Expect(meta.NodeAddresses).To(Equal(node.Status.Addresses))
+		})
+	}
+}
+
+func TestWorkerNodeMissingFromInstanceAPI(t *testing.T) {
+	g := NewWithT(t)
+	node := newControlPlaneNode(labelNodeRoleControlPlane)
+	node.Labels = nil
+	i, _ := newV2TestSetup(t, nil, node)
+
+	exists, err := i.InstanceExists(context.TODO(), node)
+	g.Expect(err).To(BeNil())
+	g.Expect(exists).To(BeFalse())
+
+	_, err = i.InstanceMetadata(context.TODO(), node)
+	g.Expect(err).To(HaveOccurred())
+}
+
+// A transient API failure must not be mistaken for a missing control-plane instance.
+func TestControlPlaneNodeAPIErrorIsReturned(t *testing.T) {
+	g := NewWithT(t)
+	node := newControlPlaneNode(labelNodeRoleControlPlane)
+	i, _ := newV2TestSetup(t, nil, node)
+	i.client.civoClient = &listInstancesErrorClient{Clienter: i.client.civoClient, err: errors.New("api down")}
+
+	exists, err := i.InstanceExists(context.TODO(), node)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(exists).To(BeTrue())
+
+	_, err = i.InstanceMetadata(context.TODO(), node)
+	g.Expect(err).To(HaveOccurred())
+}

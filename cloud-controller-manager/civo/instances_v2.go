@@ -35,12 +35,29 @@ func (i *instancesV2) findInstance(node *v1.Node) (civogo.Instance, error) {
 	return utils.CivoInstanceFromName(ClusterID, node.Name, i.client.civoClient)
 }
 
+// Labels that k3s sets on control-plane nodes.
+const (
+	labelNodeRoleControlPlane = "node-role.kubernetes.io/control-plane"
+	labelNodeRoleMaster       = "node-role.kubernetes.io/master"
+)
+
+// isControlPlane reports whether node is a control-plane node. The Civo
+// instance API does not list a cluster's control-plane instances, so these
+// nodes are never found by name or providerID.
+func isControlPlane(node *v1.Node) bool {
+	_, cp := node.Labels[labelNodeRoleControlPlane]
+	_, master := node.Labels[labelNodeRoleMaster]
+	return cp || master
+}
+
 // InstanceExists returns true if the instance for the given node exists.
 // If false is returned with no error, the node will be deleted by the cloud controller manager.
 func (i *instancesV2) InstanceExists(ctx context.Context, node *v1.Node) (bool, error) {
 	_, err := i.findInstance(node)
 	if errors.Is(err, cloudprovider.InstanceNotFound) {
-		return false, nil
+		// A control-plane node is missing from the instance API by design;
+		// deleting it would make kubelet re-register it uninitialized.
+		return isControlPlane(node), nil
 	}
 	if err != nil {
 		klog.Errorf("Unable to get instance for node %s, error: %v", node.Name, err)
@@ -69,6 +86,11 @@ func (i *instancesV2) InstanceShutdown(ctx context.Context, node *v1.Node) (bool
 // node stays unschedulable.
 func (i *instancesV2) InstanceMetadata(ctx context.Context, node *v1.Node) (*cloudprovider.InstanceMetadata, error) {
 	instance, err := i.findInstance(node)
+	if errors.Is(err, cloudprovider.InstanceNotFound) && isControlPlane(node) {
+		// Initialize the control-plane node from the addresses kubelet reported:
+		// they include the provided node IP, which the node controller requires.
+		return &cloudprovider.InstanceMetadata{NodeAddresses: node.Status.Addresses}, nil
+	}
 	if err != nil {
 		klog.Errorf("Unable to get instance for node %s, error: %v", node.Name, err)
 		return nil, err
